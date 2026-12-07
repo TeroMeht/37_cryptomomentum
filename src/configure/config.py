@@ -22,7 +22,7 @@ class Settings(BaseSettings):
 
     class Config:
         ENV_REPO = Path("C:/codebase/env-repo")
-        env_file = ENV_REPO / "31_Cryptos.env"
+        env_file = ENV_REPO / "37_cryptomomentum.env"
         env_file_encoding = "utf-8"
         case_sensitive = True
 
