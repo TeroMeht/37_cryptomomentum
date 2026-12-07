@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Runner viewer</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --card:#ffffff; --text:#1b1f24; --muted:#6b7280; --line:#e3e6ea;
+    --ok:#15803d; --okbg:#dcfce7; --bad:#b91c1c; --badbg:#fee2e2; --accent:#2563eb; --warn:#a16207;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0f1216; --card:#171b21; --text:#e6e9ee; --muted:#8b94a3; --line:#262c35;
+      --ok:#4ade80; --okbg:#14301f; --bad:#f87171; --badbg:#3b1616; --accent:#60a5fa; --warn:#fbbf24;
+    }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  main{max-width:1200px;margin:0 auto;padding:16px}
+  header{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+  h1{font-size:18px;margin:0;margin-right:auto}
+  h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:0 0 8px}
+  .muted{color:var(--muted)} .ok{color:var(--ok)} .bad{color:var(--bad)}
+  .badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600;
+         background:var(--line);color:var(--muted)}
+  .badge.ok{background:var(--okbg);color:var(--ok)}
+  .badge.bad{background:var(--badbg);color:var(--bad)}
+  #err{margin:0 0 12px;padding:10px 14px;border-radius:8px;background:var(--badbg);color:var(--bad)}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-bottom:12px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .big{font-size:26px;font-weight:700;line-height:1.1;margin-bottom:4px}
+  .kv{display:flex;justify-content:space-between;gap:12px}
+  .kv span:first-child{color:var(--muted)}
+  section.card{margin-bottom:12px}
+  .scroll{overflow-x:auto}
+  table{border-collapse:collapse;width:100%;font-size:13px}
+  th,td{padding:5px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+  th{color:var(--muted);font-weight:600;font-size:12px}
+  .r{text-align:right;font-variant-numeric:tabular-nums}
+  td.msg{white-space:pre-wrap;max-width:560px;word-break:break-word}
+  .chartbox{position:relative;height:320px}
+  footer{color:var(--muted);font-size:12px;margin-top:8px}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1 id="title">Runner viewer</h1>
+    <span id="mode" class="badge" hidden></span>
+  </header>
+
+  <div id="err" hidden></div>
+
+  <div class="cards">
+    <div class="card">
+      <h2>Signal (last closed bar)</h2>
+      <div id="sig" class="big muted">–</div>
+      <div id="sig-sub" class="muted"></div>
+      <div id="sig-kv"></div>
+    </div>
+    <div class="card">
+      <h2>Position</h2>
+      <div id="pos" class="big muted">–</div>
+      <div id="pos-sub" class="muted"></div>
+    </div>
+    <div class="card">
+      <h2>Last run</h2>
+      <div id="run" class="big muted">–</div>
+      <div id="run-sub" class="muted"></div>
+    </div>
+    <div class="card">
+      <h2>Heartbeat</h2>
+      <div id="hb" class="big muted">–</div>
+      <div id="hb-sub" class="muted"></div>
+    </div>
+  </div>
+
+  <section class="card" id="chartcard">
+    <h2>Price, Bollinger bands and SMA (4h bars)</h2>
+    <div class="chartbox"><canvas id="chart"></canvas></div>
+  </section>
+
+  <section class="card">
+    <h2>Trades</h2>
+    <div class="scroll"><table id="t-trades"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Runs</h2>
+    <div class="scroll"><table id="t-runs"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Warnings and errors</h2>
+    <div class="scroll"><table id="t-events"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Signals</h2>
+    <div class="scroll"><table id="t-signals"></table></div>
+  </section>
+
+  <footer>All times UTC. Refreshes every 15 s. <span id="updated"></span></footer>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const raw = html => ({raw: html});
+const num = (v, d = 2) => v == null ? "–" :
+  Number(v).toLocaleString("en-US", {minimumFractionDigits: d, maximumFractionDigits: d});
+const utc = iso => iso ? new Date(iso).toISOString().slice(5, 16).replace("T", " ") : "–";
+const ago = iso => {
+  if (!iso) return "–";
+  const s = (Date.now() - new Date(iso)) / 1000;
+  if (s < 90) return Math.round(s) + " s ago";
+  if (s < 5400) return Math.round(s / 60) + " min ago";
+  if (s < 172800) return (s / 3600).toFixed(1) + " h ago";
+  return Math.round(s / 86400) + " d ago";
+};
+const badge = (text, kind = "") => raw(`<span class="badge ${kind}">${esc(text)}</span>`);
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+
+async function getJSON(url) {
+  const r = await fetch(url, {cache: "no-store"});
+  if (!r.ok) throw new Error(url + " -> HTTP " + r.status);
+  return r.json();
+}
+
+function table(id, cols, rows) {
+  const el = $(id);
+  if (!rows.length) { el.innerHTML = '<tbody><tr><td class="muted">No data yet</td></tr></tbody>'; return; }
+  const cell = v => (v && v.raw !== undefined) ? v.raw : esc(v);
+  el.innerHTML =
+    "<thead><tr>" + cols.map(c => `<th class="${c.c || ""}">${esc(c.h)}</th>`).join("") + "</tr></thead>" +
+    "<tbody>" + rows.map(r =>
+      "<tr>" + cols.map(c => `<td class="${c.c || ""}">${cell(c.f(r))}</td>`).join("") + "</tr>").join("") +
+    "</tbody>";
+}
+
+function setBig(id, text, kind) {
+  const el = $(id);
+  el.textContent = text;
+  el.className = "big " + (kind || "muted");
+}
+
+function renderStatus(st) {
+  const hb = st.heartbeat;
+  const run = st.last_run;
+  const mode = (hb && hb.mode) || (run && run.mode);
+  const inst = (hb && hb.inst_id) || (run && run.inst_id);
+  $("title").textContent = (inst || "Runner") + " viewer";
+  $("mode").hidden = !mode;
+  $("mode").textContent = mode || "";
+  $("mode").className = "badge " + (mode === "LIVE" ? "bad" : "");
+
+  const s = st.last_signal;
+  if (s) {
+    setBig("sig", s.signal, s.signal === "LONG" ? "ok" : "muted");
+    $("sig-sub").textContent = `bar ${utc(s.bar)} UTC, close ${num(s.close)}`;
+    const hint = s.signal === "FLAT"
+      ? `Entry needs a close above ${num(Math.max(s.upper, s.long_sma))}`
+      : `Exit on a close below ${num(s.middle)}`;
+    $("sig-kv").innerHTML =
+      `<div class="kv"><span>Upper band</span><span>${num(s.upper)}</span></div>` +
+      `<div class="kv"><span>Middle band</span><span>${num(s.middle)}</span></div>` +
+      `<div class="kv"><span>Long SMA</span><span>${num(s.long_sma)}</span></div>` +
+      `<div class="muted">${esc(hint)}</div>`;
+  }
+
+  setBig("pos", st.position || "–", st.position === "LONG" ? "ok" : "muted");
+  $("pos-sub").textContent = st.position_as_of ? `read from the exchange ${ago(st.position_as_of)}` : "";
+
+  if (run) {
+    setBig("run", run.status, run.status === "ok" ? "ok" : "muted");
+    $("run-sub").textContent = `${ago(run.started_utc)} · ` + (run.action ? `action: ${run.action}` : "no action") +
+      (run.error ? ` · ${run.error}` : "");
+  }
+
+  if (hb) {
+    setBig("hb", ago(hb.alive_utc), "muted");
+    $("hb-sub").textContent = `process started ${utc(hb.started_utc)} UTC`;
+  }
+  $("updated").textContent = `Refreshed ${new Date().toISOString().slice(11, 19)} UTC.`;
+}
+
+let chart = null;
+function renderChart(signals, trades) {
+  if (!window.Chart || !signals.length) { $("chartcard").hidden = true; return; }
+  $("chartcard").hidden = false;
+  const s = signals.slice().reverse();                      // oldest first
+  const idx = new Map(s.map((x, i) => [x.bar, i]));
+  const marks = side => {
+    const a = new Array(s.length).fill(null);
+    trades.filter(t => t.side === side && t.filled_base > 0).forEach(t => {
+      const i = idx.get(t.signal_bar);
+      if (i !== undefined) a[i] = t.avg_px || s[i].close;
+    });
+    return a;
+  };
+  const line = (label, data, color, extra = {}) => ({
+    label, data, borderColor: color, backgroundColor: color, borderWidth: 1.5,
+    pointRadius: 0, tension: 0, ...extra,
+  });
+  const datasets = [
+    line("Close", s.map(x => x.close), css("--text"), {borderWidth: 2}),
+    line("Upper band", s.map(x => x.upper), css("--accent"), {borderDash: [5, 4]}),
+    line("Middle band", s.map(x => x.middle), css("--warn"), {borderDash: [5, 4]}),
+    line("Long SMA", s.map(x => x.long_sma), css("--muted"), {borderDash: [2, 3]}),
+    line("Buy", marks("buy"), css("--ok"), {showLine: false, pointRadius: 7, pointStyle: "triangle"}),
+    line("Sell", marks("sell"), css("--bad"), {showLine: false, pointRadius: 7, pointStyle: "triangle", rotation: 180}),
+  ];
+  const labels = s.map(x => utc(x.bar));
+
+  if (chart) {
+    chart.data.labels = labels;
+    chart.data.datasets = datasets;
+    chart.update("none");
+    return;
+  }
+  Chart.defaults.color = css("--muted");
+  Chart.defaults.borderColor = css("--line");
+  chart = new Chart($("chart"), {
+    type: "line",
+    data: {labels, datasets},
+    options: {
+      animation: false, responsive: true, maintainAspectRatio: false,
+      interaction: {mode: "index", intersect: false},
+      plugins: {legend: {position: "top", labels: {usePointStyle: true, boxWidth: 8}}},
+      scales: {x: {ticks: {maxTicksLimit: 8}}, y: {ticks: {callback: v => num(v, 0)}}},
+    },
+  });
+}
+
+async function refresh() {
+  try {
+    const [st, signals, runs, trades, events] = await Promise.all([
+      getJSON("/api/status"), getJSON("/api/signals?limit=120"), getJSON("/api/runs?limit=20"),
+      getJSON("/api/trades?limit=40"), getJSON("/api/events?limit=25"),
+    ]);
+    $("err").hidden = true;
+    renderStatus(st);
+    renderChart(signals, trades);
+
+    table("t-trades", [
+      {h: "Time", f: t => utc(t.time_utc)},
+      {h: "Env", f: t => t.env},
+      {h: "Side", f: t => badge(t.side.toUpperCase(), t.side === "buy" ? "ok" : "bad")},
+      {h: "Try", c: "r", f: t => t.attempt},
+      {h: "Filled", c: "r", f: t => num(t.filled_base, 8)},
+      {h: "Avg price", c: "r", f: t => num(t.avg_px)},
+      {h: "Fee", c: "r", f: t => num(t.fee, 6) + (t.fee_ccy ? " " + t.fee_ccy : "")},
+      {h: "State", f: t => t.state},
+      {h: "Signal bar", f: t => utc(t.signal_bar)},
+      {h: "Order id", f: t => t.ord_id},
+    ], trades);
+
+    table("t-runs", [
+      {h: "Started", f: r => utc(r.started_utc)},
+      {h: "Status", f: r => badge(r.status, r.status === "ok" ? "ok" : "")},
+      {h: "Mode", f: r => r.mode},
+      {h: "Bar", f: r => utc(r.bar)},
+      {h: "Signal", f: r => r.signal},
+      {h: "Position", f: r => r.position},
+      {h: "Action", f: r => r.action},
+      {h: "Error", f: r => r.error},
+    ], runs);
+
+    table("t-events", [
+      {h: "Time", f: e => utc(e.ts)},
+      {h: "Level", f: e => badge(e.level, e.level === "ERROR" ? "bad" : "")},
+      {h: "Logger", f: e => e.logger},
+      {h: "Message", c: "msg", f: e => e.message.length > 600 ? e.message.slice(0, 600) + " …" : e.message},
+    ], events);
+
+    table("t-signals", [
+      {h: "Bar", f: x => utc(x.bar)},
+      {h: "Signal", f: x => badge(x.signal, x.signal === "LONG" ? "ok" : "")},
+      {h: "Close", c: "r", f: x => num(x.close)},
+      {h: "Upper", c: "r", f: x => num(x.upper)},
+      {h: "Middle", c: "r", f: x => num(x.middle)},
+      {h: "Long SMA", c: "r", f: x => num(x.long_sma)},
+      {h: "Entry trigger", f: x => x.enter ? "yes" : ""},
+      {h: "Exit trigger", f: x => x.exit ? "yes" : ""},
+    ], signals.slice(0, 20));
+  } catch (e) {
+    $("err").textContent = "Cannot reach the API: " + e.message;
+    $("err").hidden = false;
+  }
+}
+
+refresh();
+setInterval(refresh, 15000);
+</script>
+</body>
+</html>

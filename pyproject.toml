@@ -1,0 +1,21 @@
+[project]
+name = "37-cryptomomentum"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "TeroMeht", email = "mehtanen.tero@outlook.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165.2",
+    "pandas>=3.1.2",
+    "pyarrow>=26.0.1",
+    "pydantic-settings>=2.16.4",
+    "requests>=2.34.2",
+    "uvicorn>=0.55.0",
+]
+
+[project.scripts]
+37-cryptomomentum = "37_cryptomomentum:main"
+
