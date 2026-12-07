@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     class Config:
         ENV_REPO = Path(os.getenv(
             "ENV_REPO",
-            "C:/codebase/env-repo" if os.name == "nt" else "/opt/env-repo"
+            "C:/codebase/env-repo" if os.name == "nt" else "/etc/env-repo"
         ))
 
         env_file = ENV_REPO / "37_cryptomomentum.env"
