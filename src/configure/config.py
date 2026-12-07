@@ -1,6 +1,6 @@
 from pathlib import Path
 from pydantic_settings import BaseSettings
-
+import os
 
 class Settings(BaseSettings):
 
@@ -21,7 +21,11 @@ class Settings(BaseSettings):
     TIMEZONE: str
 
     class Config:
-        ENV_REPO = Path("C:/codebase/env-repo")
+        ENV_REPO = Path(os.getenv(
+            "ENV_REPO",
+            "C:/codebase/env-repo" if os.name == "nt" else "/opt/env-repo"
+        ))
+
         env_file = ENV_REPO / "37_cryptomomentum.env"
         env_file_encoding = "utf-8"
         case_sensitive = True
