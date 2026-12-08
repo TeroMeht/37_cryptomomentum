@@ -44,6 +44,21 @@ class Signal(Model):
 
 
 @dataclass
+class Candle(Model):
+    """One closed OHLCV bar. One row per (inst_id, interval, open_time)."""
+    inst_id: str
+    interval: str         # 4h
+    open_time: str        # ISO UTC open time of the bar
+    close: float
+    saved_utc: str        # when the runner stored it
+    open: float | None = None
+    high: float | None = None
+    low: float | None = None
+    volume: float | None = None
+    id: int | None = None
+
+
+@dataclass
 class Run(Model):
     """One call of run_once(): what it saw, what it did, how it ended."""
     started_utc: str

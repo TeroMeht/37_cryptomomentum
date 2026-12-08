@@ -2,7 +2,8 @@
 
 - The runner writes, the monitor only reads (read_only=True connections).
 - WAL mode lets both work at the same time.
-- DB path: $RUNNER_DB if set, otherwise <project>/data/runner.db.
+- DB path: $RUNNER_DB if set, otherwise <project root>/logs/runner.db
+  (the same folder as runner.log).
   Set RUNNER_DB to a different file for replay / tests.
 """
 from __future__ import annotations
@@ -16,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from storage.models import Event, Heartbeat, Run, Signal, Trade
+from storage.models import Candle, Event, Heartbeat, Run, Signal, Trade
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS signals (
@@ -32,6 +33,26 @@ CREATE TABLE IF NOT EXISTS signals (
     exit      INTEGER NOT NULL,
     signal    TEXT    NOT NULL,
     UNIQUE (inst_id, bar)
+);
+
+CREATE TABLE IF NOT EXISTS candles (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    inst_id   TEXT NOT NULL,
+    interval  TEXT NOT NULL,
+    open_time TEXT NOT NULL,
+    open      REAL,
+    high      REAL,
+    low       REAL,
+    close     REAL NOT NULL,
+    volume    REAL,
+    saved_utc TEXT NOT NULL,
+    UNIQUE (inst_id, interval, open_time)
+);
+
+CREATE TABLE IF NOT EXISTS params (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    updated_utc TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -180,6 +201,50 @@ def insert_signal(sig: Signal) -> None:
         _insert(con, "signals", sig, conflict=("inst_id", "bar"))
 
 
+def insert_signals_if_missing(sigs: list[Signal]) -> int:
+    """Backfill history for the chart: add bars not stored yet, never touch existing rows."""
+    if not sigs:
+        return 0
+    rows = [asdict(s) for s in sigs]
+    for r in rows:
+        r.pop("id", None)
+    cols = ", ".join(rows[0])
+    placeholders = ", ".join(f":{k}" for k in rows[0])
+    sql = (f"INSERT INTO signals ({cols}) VALUES ({placeholders}) "
+           f"ON CONFLICT(inst_id, bar) DO NOTHING")
+    with connect() as con:
+        return con.executemany(sql, rows).rowcount
+
+
+def insert_candles_if_missing(candles: list[Candle]) -> int:
+    """Store bars that aren't in the DB yet; existing bars are never touched.
+    Returns how many rows were added."""
+    if not candles:
+        return 0
+    rows = [asdict(c) for c in candles]
+    for r in rows:
+        r.pop("id", None)
+    cols = ", ".join(rows[0])
+    placeholders = ", ".join(f":{k}" for k in rows[0])
+    sql = (f"INSERT INTO candles ({cols}) VALUES ({placeholders}) "
+           f"ON CONFLICT(inst_id, interval, open_time) DO NOTHING")
+    with connect() as con:
+        before = con.total_changes
+        con.executemany(sql, rows)
+        return con.total_changes - before
+
+
+def set_params(params: dict[str, Any]) -> None:
+    """Publish the settings the runner is using, so the viewer shows what really runs."""
+    now = _now()
+    with connect() as con:
+        con.executemany(
+            "INSERT INTO params (key, value, updated_utc) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_utc = excluded.updated_utc",
+            [(k, str(v), now) for k, v in params.items()],
+        )
+
+
 def insert_trade(trade: Trade) -> None:
     with connect() as con:
         _insert(con, "trades", trade, conflict=("cl_ord_id",))
@@ -249,6 +314,22 @@ def last_signal(inst_id: str | None = None) -> Signal | None:
     else:
         rows = latest_signals(1)
     return rows[0] if rows else None
+
+
+def get_params() -> dict[str, str]:
+    with connect(read_only=True) as con:
+        return {r["key"]: r["value"] for r in con.execute("SELECT key, value FROM params")}
+
+
+def count_candles(inst_id: str, interval: str) -> int:
+    with connect(read_only=True) as con:
+        return con.execute("SELECT COUNT(*) FROM candles WHERE inst_id = ? AND interval = ?",
+                           (inst_id, interval)).fetchone()[0]
+
+
+def latest_candles(inst_id: str, interval: str, limit: int = 500) -> list[Candle]:
+    return _select(Candle, "SELECT * FROM candles WHERE inst_id = ? AND interval = ? "
+                           "ORDER BY open_time DESC LIMIT ?", (inst_id, interval, limit))
 
 
 def latest_runs(limit: int = 50) -> list[Run]:

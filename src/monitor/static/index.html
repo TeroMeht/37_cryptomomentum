@@ -34,13 +34,21 @@
   .kv{display:flex;justify-content:space-between;gap:12px}
   .kv span:first-child{color:var(--muted)}
   section.card{margin-bottom:12px}
+  .params{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px 20px}
+  .params .k{display:block;color:var(--muted);font-size:12px}
+  .params .v{font-weight:600}
+  .params .wide{grid-column:1/-1}
+  .legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 8px;font-size:12px;color:var(--muted)}
+  .legend i{display:inline-block;width:18px;height:0;border-top:2px solid;vertical-align:middle;margin-right:5px}
+  .legend i.dash{border-top-style:dashed} .legend i.dot{border-top-style:dotted}
+  .legend b{display:inline-block;width:9px;height:9px;border-radius:2px;vertical-align:middle;margin-right:5px}
+  .chartbox{width:100%;height:440px}
   .scroll{overflow-x:auto}
   table{border-collapse:collapse;width:100%;font-size:13px}
   th,td{padding:5px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
   th{color:var(--muted);font-weight:600;font-size:12px}
   .r{text-align:right;font-variant-numeric:tabular-nums}
   td.msg{white-space:pre-wrap;max-width:560px;word-break:break-word}
-  .chartbox{position:relative;height:320px}
   footer{color:var(--muted);font-size:12px;margin-top:8px}
 </style>
 </head>
@@ -77,9 +85,21 @@
     </div>
   </div>
 
-  <section class="card" id="chartcard">
-    <h2>Price, Bollinger bands and SMA (4h bars)</h2>
-    <div class="chartbox"><canvas id="chart"></canvas></div>
+  <section class="card">
+    <h2>Strategy parameters</h2>
+    <div id="params" class="params"><span class="muted">Not reported yet.</span></div>
+  </section>
+
+  <section class="card">
+    <h2>Candles with strategy</h2>
+    <div id="legend" class="legend"></div>
+    <div id="chart" class="chartbox"></div>
+    <div id="chart-empty" class="muted" hidden>No candles stored yet.</div>
+  </section>
+
+  <section class="card">
+    <h2>Candles</h2>
+    <div class="scroll"><table id="t-candles"></table></div>
   </section>
 
   <section class="card">
@@ -102,10 +122,10 @@
     <div class="scroll"><table id="t-signals"></table></div>
   </section>
 
-  <footer>All times UTC. Refreshes every 15 s. <span id="updated"></span></footer>
+  <footer>All times UTC (chart axis included). Refreshes every 15 s. <span id="updated"></span></footer>
 </main>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g,
@@ -124,6 +144,7 @@ const ago = iso => {
 };
 const badge = (text, kind = "") => raw(`<span class="badge ${kind}">${esc(text)}</span>`);
 const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const ts = iso => Math.floor(new Date(iso).getTime() / 1000);   // chart time = UTC seconds
 
 async function getJSON(url) {
   const r = await fetch(url, {cache: "no-store"});
@@ -147,6 +168,8 @@ function setBig(id, text, kind) {
   el.textContent = text;
   el.className = "big " + (kind || "muted");
 }
+
+// ------------------------------------------------------------- status cards
 
 function renderStatus(st) {
   const hb = st.heartbeat;
@@ -188,63 +211,133 @@ function renderStatus(st) {
   $("updated").textContent = `Refreshed ${new Date().toISOString().slice(11, 19)} UTC.`;
 }
 
-let chart = null;
-function renderChart(signals, trades) {
-  if (!window.Chart || !signals.length) { $("chartcard").hidden = true; return; }
-  $("chartcard").hidden = false;
-  const s = signals.slice().reverse();                      // oldest first
-  const idx = new Map(s.map((x, i) => [x.bar, i]));
-  const marks = side => {
-    const a = new Array(s.length).fill(null);
-    trades.filter(t => t.side === side && t.filled_base > 0).forEach(t => {
-      const i = idx.get(t.signal_bar);
-      if (i !== undefined) a[i] = t.avg_px || s[i].close;
-    });
-    return a;
-  };
-  const line = (label, data, color, extra = {}) => ({
-    label, data, borderColor: color, backgroundColor: color, borderWidth: 1.5,
-    pointRadius: 0, tension: 0, ...extra,
-  });
-  const datasets = [
-    line("Close", s.map(x => x.close), css("--text"), {borderWidth: 2}),
-    line("Upper band", s.map(x => x.upper), css("--accent"), {borderDash: [5, 4]}),
-    line("Middle band", s.map(x => x.middle), css("--warn"), {borderDash: [5, 4]}),
-    line("Long SMA", s.map(x => x.long_sma), css("--muted"), {borderDash: [2, 3]}),
-    line("Buy", marks("buy"), css("--ok"), {showLine: false, pointRadius: 7, pointStyle: "triangle"}),
-    line("Sell", marks("sell"), css("--bad"), {showLine: false, pointRadius: 7, pointStyle: "triangle", rotation: 180}),
-  ];
-  const labels = s.map(x => utc(x.bar));
+// ------------------------------------------------------------- strategy parameters
 
-  if (chart) {
-    chart.data.labels = labels;
-    chart.data.datasets = datasets;
-    chart.update("none");
+const PARAMS = [
+  ["inst_id", "Instrument"], ["interval", "Candle interval"], ["bb_length", "Bollinger length"],
+  ["bb_std", "Bollinger std deviations"], ["sma_long", "Long SMA length"],
+  ["trade_eur", "Trade size (EUR)"], ["run_delay_s", "Run delay after candle close (s)"],
+];
+const PARAMS_WIDE = [["entry_rule", "Entry rule"], ["exit_rule", "Exit rule"]];
+
+function renderParams(p) {
+  const known = new Set([...PARAMS, ...PARAMS_WIDE].map(x => x[0]));
+  const extra = Object.keys(p).filter(k => !known.has(k)).map(k => [k, k]);
+  const item = (cls, [k, label]) => p[k] == null ? "" :
+    `<div class="${cls}"><span class="k">${esc(label)}</span><span class="v">${esc(p[k])}</span></div>`;
+  const html =
+    PARAMS.map(x => item("", x)).join("") + extra.map(x => item("", x)).join("") +
+    PARAMS_WIDE.map(x => item("wide", x)).join("");
+  $("params").innerHTML = html || '<span class="muted">Not reported yet. Restart the runner to publish them.</span>';
+}
+
+// ------------------------------------------------------------- candlestick chart
+
+let lw = null;
+const S = {};
+let fitted = false;
+
+function initChart() {
+  if (lw) return;
+  lw = LightweightCharts.createChart($("chart"), {
+    autoSize: true,
+    layout: {background: {type: "solid", color: "rgba(0,0,0,0)"}, textColor: css("--muted")},
+    grid: {vertLines: {color: css("--line")}, horzLines: {color: css("--line")}},
+    rightPriceScale: {borderColor: css("--line")},
+    timeScale: {borderColor: css("--line"), timeVisible: true, secondsVisible: false},
+  });
+  S.candles = lw.addCandlestickSeries({
+    upColor: css("--ok"), downColor: css("--bad"), borderVisible: false,
+    wickUpColor: css("--ok"), wickDownColor: css("--bad"),
+  });
+  const line = (color, lineWidth, lineStyle) => lw.addLineSeries({
+    color, lineWidth, lineStyle, priceLineVisible: false, lastValueVisible: false,
+    crosshairMarkerVisible: false,
+  });
+  S.upper = line(css("--accent"), 1, 2);    // dashed
+  S.middle = line(css("--warn"), 1, 2);     // dashed
+  S.sma = line(css("--muted"), 2, 1);       // dotted
+}
+
+function renderLegend(p) {
+  const bb = (p.bb_length && p.bb_std) ? ` (${p.bb_length}, ${p.bb_std}σ)` : "";
+  const sma = p.sma_long ? ` ${p.sma_long}` : "";
+  $("legend").innerHTML =
+    `<span><i class="dash" style="border-color:${css("--accent")}"></i>Upper band${esc(bb)}</span>` +
+    `<span><i class="dash" style="border-color:${css("--warn")}"></i>Middle band</span>` +
+    `<span><i class="dot" style="border-color:${css("--muted")}"></i>SMA${esc(sma)}</span>` +
+    `<span><b style="background:${css("--ok")}"></b>Buy</span>` +
+    `<span><b style="background:${css("--bad")}"></b>Sell</span>`;
+}
+
+function renderChart(candles, signals, trades, params) {
+  const has = candles.length > 0 && window.LightweightCharts;
+  $("chart").hidden = !has;
+  $("legend").hidden = !has;
+  $("chart-empty").hidden = !!has;
+  if (!has) {
+    $("chart-empty").textContent = window.LightweightCharts
+      ? "No candles stored yet." : "Chart library could not be loaded (no internet?). The tables below still work.";
+    $("chart-empty").hidden = false;
     return;
   }
-  Chart.defaults.color = css("--muted");
-  Chart.defaults.borderColor = css("--line");
-  chart = new Chart($("chart"), {
-    type: "line",
-    data: {labels, datasets},
-    options: {
-      animation: false, responsive: true, maintainAspectRatio: false,
-      interaction: {mode: "index", intersect: false},
-      plugins: {legend: {position: "top", labels: {usePointStyle: true, boxWidth: 8}}},
-      scales: {x: {ticks: {maxTicksLimit: 8}}, y: {ticks: {callback: v => num(v, 0)}}},
-    },
-  });
+  initChart();
+  renderLegend(params);
+
+  const c = candles.slice().reverse();                         // oldest first
+  S.candles.setData(c.map(x => ({
+    time: ts(x.open_time), open: x.open ?? x.close, high: x.high ?? x.close,
+    low: x.low ?? x.close, close: x.close,
+  })));
+
+  const sg = signals.slice().reverse();
+  S.upper.setData(sg.map(x => ({time: ts(x.bar), value: x.upper})));
+  S.middle.setData(sg.map(x => ({time: ts(x.bar), value: x.middle})));
+  S.sma.setData(sg.map(x => ({time: ts(x.bar), value: x.long_sma})));
+
+  // Trades are marked on the bar whose close triggered them.
+  const times = new Set(c.map(x => ts(x.open_time)));
+  S.candles.setMarkers(trades
+    .filter(t => t.filled_base > 0 && times.has(ts(t.signal_bar)))
+    .map(t => ({
+      time: ts(t.signal_bar),
+      position: t.side === "buy" ? "belowBar" : "aboveBar",
+      color: t.side === "buy" ? css("--ok") : css("--bad"),
+      shape: t.side === "buy" ? "arrowUp" : "arrowDown",
+      text: `${t.side.toUpperCase()} ${num(t.avg_px, 0)}`,
+    }))
+    .sort((a, b) => a.time - b.time));
+
+  if (!fitted) { lw.timeScale().fitContent(); fitted = true; }   // don't reset the user's zoom on refresh
 }
+
+// ------------------------------------------------------------- refresh
 
 async function refresh() {
   try {
-    const [st, signals, runs, trades, events] = await Promise.all([
-      getJSON("/api/status"), getJSON("/api/signals?limit=120"), getJSON("/api/runs?limit=20"),
+    const [st, params, candles, signals, runs, trades, events] = await Promise.all([
+      getJSON("/api/status"), getJSON("/api/params"), getJSON("/api/candles?limit=300"),
+      getJSON("/api/signals?limit=300"), getJSON("/api/runs?limit=20"),
       getJSON("/api/trades?limit=40"), getJSON("/api/events?limit=25"),
     ]);
     $("err").hidden = true;
     renderStatus(st);
-    renderChart(signals, trades);
+    renderParams(params);
+    renderChart(candles, signals, trades, params);
+
+    table("t-candles", [
+      {h: "Open time", f: x => utc(x.open_time)},
+      {h: "Open", c: "r", f: x => num(x.open)},
+      {h: "High", c: "r", f: x => num(x.high)},
+      {h: "Low", c: "r", f: x => num(x.low)},
+      {h: "Close", c: "r", f: x => num(x.close)},
+      {h: "Change", c: "r", f: x => {
+        if (x.open == null || !x.open) return "–";
+        const ch = (x.close / x.open - 1) * 100;
+        return raw(`<span class="${ch >= 0 ? "ok" : "bad"}">${ch >= 0 ? "+" : ""}${num(ch)}%</span>`);
+      }},
+      {h: "Volume", c: "r", f: x => num(x.volume, 2)},
+    ], candles.slice(0, 20));
 
     table("t-trades", [
       {h: "Time", f: t => utc(t.time_utc)},

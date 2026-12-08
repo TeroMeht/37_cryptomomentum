@@ -11,3 +11,5 @@ wheels/
 
 # Logging
 logging/
+
+datafetch/data/

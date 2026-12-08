@@ -37,6 +37,26 @@ def status() -> dict:
     }
 
 
+@app.get("/api/params")
+def params() -> dict[str, str]:
+    """Strategy and execution settings, as published by the runner."""
+    return db.get_params()
+
+
+@app.get("/api/candles")
+def candles(limit: int = 300, inst_id: str | None = None,
+            interval: str | None = None) -> list[dict]:
+    """Stored closed candles, newest first. Defaults to the runner's instrument and interval."""
+    p = db.get_params()
+    if not inst_id:
+        hb = db.get_heartbeat()
+        inst_id = p.get("inst_id") or (hb.inst_id if hb else None)
+    if not inst_id:
+        return []
+    interval = interval or p.get("interval", "4h")
+    return [c.to_dict() for c in db.latest_candles(inst_id, interval, limit)]
+
+
 @app.get("/api/signals")
 def signals(limit: int = 120) -> list[dict]:
     return [s.to_dict() for s in db.latest_signals(limit)]

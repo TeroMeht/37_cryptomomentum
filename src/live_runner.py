@@ -15,7 +15,7 @@ from datafetch.data_layer import download_okx_data
 from indicators.calculate_indicator import bollinger_breakout_frame
 from okxclient.okx_client import OKXClient, OKXError
 from storage import db
-from storage.models import Run, Signal, Trade
+from storage.models import Candle, Run, Signal, Trade
 
 ROOT = Path(__file__).parent
 LOG_DIR = db.db_path().parent 
@@ -118,6 +118,50 @@ def closed_candles() -> pd.DataFrame:
     return df.set_index("open_time").sort_index()
 
 
+def _num(row: pd.Series, *keys: str) -> float | None:
+    """First of the given columns that exists and is not NaN, as float."""
+    for k in keys:
+        if k in row.index and pd.notna(row[k]):
+            return float(row[k])
+    return None
+
+def strategy_params() -> dict:
+    """Settings shown on the monitor page (stored in the params table)."""
+    return {
+        "inst_id": INST_ID,
+        "interval": INTERVAL,
+        "bb_length": BB_LENGTH,
+        "bb_std": BB_STD,
+        "sma_long": SMA_LONG,
+        "entry_rule": f"close above the upper Bollinger band and above SMA {SMA_LONG}",
+        "exit_rule": "close below the middle Bollinger band",
+        "trade_eur": TRADE_EUR,
+        "run_delay_s": RUN_DELAY_S,
+    }
+
+def save_candles(df: pd.DataFrame) -> None:
+    """Store closed candles in the DB (df is indexed by bar open time).
+
+    The first call, with an empty table, initialises the history that was just
+    loaded. Later calls add only the bars that are not stored yet, which also
+    fills any gap left by downtime.
+    """
+    had = db.count_candles(INST_ID, INTERVAL)
+    saved = iso()
+    candles = [
+        Candle(inst_id=INST_ID, interval=INTERVAL, open_time=ts.isoformat(),
+               open=_num(r, "open"), high=_num(r, "high"), low=_num(r, "low"),
+               close=float(r["close"]), volume=_num(r, "volume", "vol"), saved_utc=saved)
+        for ts, r in df.iterrows()
+    ]
+    added = db.insert_candles_if_missing(candles)
+    if not had:
+        log.info(f"candles: initialised {INST_ID} {INTERVAL} with {added} bars "
+                 f"({df.index[0]:%Y-%m-%d %H:%M} .. {df.index[-1]:%Y-%m-%d %H:%M} UTC)")
+    elif added:
+        log.info(f"candles: +{added} new bar(s), latest {df.index[-1]:%Y-%m-%d %H:%M} UTC")
+
+
 def wait_fill(client: OKXClient, ord_id: str, timeout: float = 20) -> dict:
     deadline = time.time() + timeout
     info = {}
@@ -134,7 +178,7 @@ def wait_fill(client: OKXClient, ord_id: str, timeout: float = 20) -> dict:
 def run_once(client: OKXClient | None = None) -> None:
     """Record the run in the DB around _run(): start row, outcome, error."""
     run_id = db.safe(db.start_run, Run(started_utc=iso(), inst_id=INST_ID))
-    db.safe(db.beat, INST_ID)
+    db.safe(db.set_params, strategy_params())
     try:
         status = _run(client, run_id)
     except Exception as e:
@@ -176,6 +220,10 @@ def _run(client: OKXClient | None, run_id: int | None) -> str:
         log.info(f"waiting for bar {expected:%Y-%m-%d %H:%M} to be published (try {attempt + 1}/10)")
         db.safe(db.beat, INST_ID)
         sleep(30)
+
+    if len(df):
+        db.safe(save_candles, df)       # a storage problem must never block trading
+
     if len(df) < SMA_LONG + BB_LENGTH:
         log.error(f"only {len(df)} candles, need {SMA_LONG + BB_LENGTH}")
         return "no_data"
