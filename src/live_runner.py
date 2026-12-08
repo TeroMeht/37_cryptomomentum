@@ -235,7 +235,17 @@ def _run(client: OKXClient | None, run_id: int | None) -> str:
         return "stale"
 
     frame = bollinger_breakout_frame(df, BB_LENGTH, BB_STD, SMA_LONG)
-    want_long = bool(frame["target_position"].iloc[-1])
+
+
+    #want_long = bool(frame["target_position"].iloc[-1])
+    # TEST MODE:
+    # Alternate LONG/FLAT every 4h candle
+    bar_time = df.index[-1]
+
+    # candles at 00,08,16 UTC => LONG
+    # candles at 04,12,20 UTC => FLAT
+    want_long = ((bar_time.hour // 4) % 2) == 0
+
     close = float(df["close"].iloc[-1])
     log_strategy(frame)
     _update(run_id, bar=bar_time.isoformat(), signal="LONG" if want_long else "FLAT")
