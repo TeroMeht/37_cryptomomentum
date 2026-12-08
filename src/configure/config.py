@@ -8,14 +8,12 @@ class Settings(BaseSettings):
     OKX_API_KEY: str
     OKX_SECRET_KEY: str
     OKX_PASSPHRASE: str
-    # 1 = demo trading (simulated funds), 0 = live
-    OKX_FLAG: str = "1"
+    OKX_FLAG: str # 1 = demo trading (simulated funds), 0 = live
     OKX_BASE_URL: str
 
     # --- Execution ---
     INST_ID: str
-    TRADE_EUR: float       # max quote amount spent per entry
-    TEST_ORDER_EUR: float    # test_connection.py --test-order size
+    EQUITY: float       # initial equity for the strategy
     RUN_DELAY_S: int           # wait after a 4h close before acting
 
     TIMEZONE: str

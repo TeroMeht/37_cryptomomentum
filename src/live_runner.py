@@ -19,7 +19,7 @@ from storage.models import Candle, Run, Signal, Trade
 
 ROOT = Path(__file__).parent
 LOG_DIR = db.db_path().parent 
-STOP_FILE = ROOT / "STOP"
+
 
 # Strategy (same as backtester.py)
 INTERVAL = "4h"
@@ -29,7 +29,7 @@ SMA_LONG = 200
 
 # Execution (env-repo)
 INST_ID = settings.INST_ID
-TRADE_EUR = settings.TRADE_EUR
+EQUITY = settings.EQUITY
 RUN_DELAY_S = settings.RUN_DELAY_S
 
 STEP = timedelta(hours=4)
@@ -135,7 +135,7 @@ def strategy_params() -> dict:
         "sma_long": SMA_LONG,
         "entry_rule": f"close above the upper Bollinger band and above SMA {SMA_LONG}",
         "exit_rule": "close below the middle Bollinger band",
-        "trade_eur": TRADE_EUR,
+        "equity": EQUITY,
         "run_delay_s": RUN_DELAY_S,
     }
 
@@ -195,18 +195,12 @@ def _update(run_id: int | None, **fields) -> None:
 
 
 def _run(client: OKXClient | None, run_id: int | None) -> str:
-    """Do one evaluation. Returns the run status written to the runs table."""
-    if STOP_FILE.exists():
-        log.warning("STOP file present - no trading")
-        return "stopped"
 
     client = client or OKXClient()
     mode = "DEMO" if client.is_demo else "LIVE"
     _update(run_id, mode=mode)
     db.safe(db.beat, INST_ID, mode)
-    if not client.is_demo and not settings.ALLOW_LIVE:
-        log.error("OKX_FLAG=0 (live) but ALLOW_LIVE=true not set - refusing to trade")
-        return "refused_live"
+
 
     # 1-2. data + signal. OKX can publish the closed candle a few seconds
     # late, so wait for the bar that just closed instead of skipping it.
@@ -288,69 +282,46 @@ def _run(client: OKXClient | None, run_id: int | None) -> str:
 
 
 def execute(client: OKXClient, inst: dict, side: str, bar_time, close: float,
-            bal: dict, base: str, quote: str, max_attempts: int = 5) -> str:
-    """Place market orders until filled. Returns 'ok' or 'no_fill'."""
-    budget = Decimal(str(min(TRADE_EUR, bal[quote] * 0.99)))   # buy: quote to spend
-    spent = Decimal("0")
-    total_filled = Decimal("0")
-    run_tag = utcnow().strftime("%H%M%S")
+            bal: dict, base: str, quote: str) -> str:
+    """Place one market order and record it. Returns 'ok' or 'no_fill'."""
+    if side == "buy":
+        sz = round_down(min(EQUITY, bal[quote] * 0.99), "0.01")   # quote currency to spend
+        tgt = "quote_ccy"
+        if sz < 1:
+            log.warning(f"BUY skipped: only {sz} {quote} available")
+            return "no_fill"
+    else:
+        sz = round_down(bal[base], inst["lotSz"])                 # sell the whole position
+        tgt = None
+        if sz < Decimal(inst["minSz"]):
+            log.warning(f"SELL skipped: {sz} {base} is below minSz")
+            return "no_fill"
 
-    for attempt in range(1, max_attempts + 1):
-        if side == "buy":
-            sz = round_down(float(budget - spent), "0.01")
-            if sz < Decimal("1"):
-                break
-            tgt = "quote_ccy"
-        else:
-            sz = round_down(client.balances(base)[base], inst["lotSz"])
-            if sz < Decimal(inst["minSz"]):
-                break
-            tgt = None
+    cl_ord_id = f"bb{side}{bar_time:%y%m%d%H}"
+    order = client.market_order(INST_ID, side, str(sz), cl_ord_id, tgt_ccy=tgt)
+    info = wait_fill(client, order["ordId"])
 
-        cl_ord_id = f"bb{side}{bar_time:%y%m%d%H}{run_tag}{attempt}"
-        order = client.market_order(INST_ID, side, str(sz), cl_ord_id, tgt_ccy=tgt)
-        info = wait_fill(client, order["ordId"])
+    state = info.get("state", "?")
+    filled = Decimal(info.get("accFillSz") or "0")
+    avg_px = Decimal(info.get("avgPx") or "0")
+    env = "demo" if client.is_demo else "live"
 
-        filled = Decimal(info.get("accFillSz") or "0")
-        avg_px = Decimal(info.get("avgPx") or "0")
-        spent += filled * avg_px
-        total_filled += filled
+    db.safe(db.insert_trade, Trade(
+        time_utc=iso(), env=env, inst_id=INST_ID,
+        signal_bar=bar_time.isoformat(), signal_close=close,
+        side=side, attempt=1, sz=float(sz),
+        sz_unit=quote if side == "buy" else base,
+        ord_id=order["ordId"], cl_ord_id=cl_ord_id, state=state,
+        filled_base=float(filled), avg_px=float(avg_px),
+        fee=float(info.get("fee") or 0), fee_ccy=info.get("feeCcy") or None,
+    ))
+    log.info(f"BB bot {env.upper()}: {side.upper()} {INST_ID} ordId={order['ordId']} "
+             f"filled {filled} @ {avg_px} ({state})")
 
-        env = "demo" if client.is_demo else "live"
-        state = info.get("state", "?")
-        db.safe(db.insert_trade, Trade(
-            time_utc=iso(),
-            env=env,
-            inst_id=INST_ID,
-            signal_bar=bar_time.isoformat(),
-            signal_close=close,
-            side=side,
-            attempt=attempt,
-            sz=float(sz),
-            sz_unit=quote if side == "buy" else base,
-            ord_id=order["ordId"],
-            cl_ord_id=cl_ord_id,
-            state=state,
-            filled_base=float(filled),
-            avg_px=float(avg_px),
-            fee=float(info.get("fee") or 0),
-            fee_ccy=info.get("feeCcy") or None,
-        ))
-        # This line is also the fallback record if the DB write above failed.
-        log.info(f"BB bot {env.upper()}: {side.upper()} {INST_ID} attempt {attempt} "
-                 f"ordId={order['ordId']} clOrdId={cl_ord_id} "
-                 f"filled {filled} @ {avg_px} ({state})")
-
-        if state == "filled" or filled == 0:
-            break
-        sleep(2)
-
-    if total_filled == 0:
-        log.warning(f"{side.upper()} {INST_ID}: nothing was filled")
+    if state != "filled":
+        log.warning(f"{side.upper()} {INST_ID}: order ended as {state}, filled {filled}")
         return "no_fill"
     return "ok"
-
-
 # ------------------------------------------------------------- loop
 
 def next_run_time(now: datetime) -> datetime:
